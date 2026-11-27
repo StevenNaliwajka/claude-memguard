@@ -1,0 +1,7 @@
+/target/
+
+# Claude Code files: never published.
+.claude/
+CLAUDE.md
+CLAUDE.local.md
+.mcp.json

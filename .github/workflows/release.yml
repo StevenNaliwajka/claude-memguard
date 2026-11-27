@@ -1,0 +1,109 @@
+name: release
+
+# A release for every version in Cargo.toml that has no tag yet: on a push
+# to main (or by hand), the binaries are built, then tag v<version> and a
+# GitHub Release with them are made from here. A version already tagged is
+# skipped.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.v.outputs.tag }}
+      new: ${{ steps.v.outputs.new }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: v
+        name: Is this version tagged yet?
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+          if [ -z "$version" ]; then echo "no version in Cargo.toml"; exit 1; fi
+          tag="v$version"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          if git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null; then
+            echo "$tag is tagged already: nothing to release"
+            echo "new=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "new=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    needs: version
+    if: needs.version.outputs.new == 'true'
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            asset: claude-memguard-linux-x86_64
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            asset: claude-memguard-macos-arm64
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            asset: claude-memguard-macos-x86_64
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            asset: claude-memguard-windows-x86_64.exe
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup target add ${{ matrix.target }}
+      - name: Build
+        run: cargo build --locked --release --target ${{ matrix.target }}
+      - name: Package
+        shell: bash
+        run: |
+          mkdir dist
+          exe=claude-memguard
+          if [ "${{ runner.os }}" = Windows ]; then exe=claude-memguard.exe; fi
+          cp "target/${{ matrix.target }}/release/$exe" "dist/${{ matrix.asset }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: dist/${{ matrix.asset }}
+          if-no-files-found: error
+
+  release:
+    needs: [version, build]
+    if: needs.version.outputs.new == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Tag and release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.version.outputs.tag }}
+        run: |
+          if git ls-remote --exit-code --tags origin "refs/tags/$TAG" >/dev/null; then
+            echo "$TAG was tagged meanwhile: nothing to do"
+            exit 0
+          fi
+          cd dist
+          chmod +x claude-memguard-linux-x86_64 claude-memguard-macos-arm64 claude-memguard-macos-x86_64
+          sha256sum claude-memguard-* > SHA256SUMS
+          gh release create "$TAG" ./* \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "claude-memguard $TAG" \
+            --notes "claude-memguard $TAG. Download the binary for your system, put it where it can stay, and run \`claude-memguard install\`. SHA256SUMS has the checksums."
