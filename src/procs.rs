@@ -21,10 +21,25 @@ pub struct Proc {
     pub unit: Option<String>,
 }
 
-/// Claude Code itself: the native program, or an npm install's node.
+/// Claude Code itself: the native program, or an npm install's node
+/// running its `cli.js` (`node …/@anthropic-ai/claude-code/cli.js`;
+/// Windows: `"C:\Program Files\nodejs\node.exe" C:\Users\…\npm\node_modules\@anthropic-ai\claude-code\cli.js`).
 pub fn is_claude(p: &Proc) -> bool {
     let n = p.name.to_ascii_lowercase();
-    n == "claude" || n == "claude.exe" || p.cmd.contains("@anthropic-ai/claude-code/cli")
+    n == "claude" || n == "claude.exe" || is_claude_cli(&p.cmd)
+}
+
+/// A command line running Claude Code's npm package.
+pub fn is_claude_cli(cmd: &str) -> bool {
+    cmd.replace('\\', "/").contains("@anthropic-ai/claude-code/cli")
+}
+
+/// Windows: whether a process of this name may be an npm install's Claude
+/// (`is_claude_cli`), worth reading its command line for.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn may_run_claude_cli(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    matches!(n.as_str(), "node.exe" | "node" | "bun.exe" | "bun")
 }
 
 /// Whether a process Claude Code started (`command`, its command line) is
@@ -257,8 +272,16 @@ pub fn table() -> Vec<Proc> {
             }
         }
     };
-    let claude: Vec<u32> = rows.iter().filter(|(_, _, n)| n.eq_ignore_ascii_case("claude.exe")).map(|(p, _, _)| *p).collect();
-    let cmds: HashMap<u32, String> = crate::platform::children_of(&claude).into_iter().map(|(_, c, cmd)| (c, cmd)).collect();
+    // Claude: claude.exe, or node.exe running its npm package (whose command
+    // line says so).
+    let mut cmds: HashMap<u32, String> = HashMap::new();
+    for (pid, _, _) in rows.iter().filter(|(_, _, n)| may_run_claude_cli(n)) {
+        if let Some(c) = crate::platform::command_line(*pid).filter(|c| is_claude_cli(c)) {
+            cmds.insert(*pid, c);
+        }
+    }
+    let claude: Vec<u32> = rows.iter().filter(|(p, _, n)| n.eq_ignore_ascii_case("claude.exe") || cmds.contains_key(p)).map(|(p, _, _)| *p).collect();
+    cmds.extend(crate::platform::children_of(&claude).into_iter().map(|(_, c, cmd)| (c, cmd)));
     rows.into_iter()
         .filter(|(pid, _, _)| *pid != 0)
         .map(|(pid, ppid, name)| Proc { pid, ppid, kb: kb(pid), cmd: cmds.get(&pid).cloned().unwrap_or_default(), name, unit: None })
@@ -365,6 +388,56 @@ mod tests {
         assert!(t[1].cmd.contains("shell-snapshots"));
         assert!(is_claude(&Proc { name: "node".into(), cmd: "node /usr/lib/node_modules/@anthropic-ai/claude-code/cli.js".into(), ..Default::default() }));
         assert!(parse_ps("").is_empty());
+    }
+
+    /// Claude Code from npm on Windows: node.exe running its cli.js, with a
+    /// PowerShell under it (as `table` reads them there: every name, the
+    /// command lines of node and of Claude's children).
+    #[test]
+    fn npm_claude_on_windows_is_a_session() {
+        let ps = r#"C:\Program Files\PowerShell\7\pwsh.exe -NoProfile -Command $env:CLAUDE_CODE_SHELL_LAUNCHER_SCRIPT; cargo test"#;
+        let table = vec![
+            p(4, 0, 1, "System", ""),
+            p(900, 4, 50, "explorer.exe", ""),
+            p(1000, 900, 20, "WindowsTerminal.exe", ""),
+            p(1010, 1000, 5, "cmd.exe", ""),
+            p(
+                1020,
+                1010,
+                700,
+                "node.exe",
+                r#""C:\Program Files\nodejs\node.exe" "C:\Users\user\AppData\Roaming\npm\node_modules\@anthropic-ai\claude-code\cli.js" --resume"#,
+            ),
+            p(1030, 1020, 30, "pwsh.exe", ps),
+            p(1040, 1030, 6_000, "cargo.exe", ""),
+            p(1041, 1040, 9_000, "rustc.exe", ""),
+            p(1050, 1020, 400, "node.exe", r#""C:\Program Files\nodejs\node.exe" C:\Users\user\mcp\server.js"#),
+            p(2000, 900, 300, "node.exe", r#"node C:\work\app\server.js"#),
+        ];
+        assert!(is_claude(&table[4]), "node.exe running claude-code's cli.js is Claude");
+        assert!(!is_claude(&table[8]) && !is_claude(&table[9]), "other node programs aren't");
+        assert!(may_run_claude_cli("node.exe") && may_run_claude_cli("NODE.EXE") && !may_run_claude_cli("cmd.exe"));
+        assert_eq!(sessions_in(&table), (1, 700));
+        let w = work_of(&table);
+        assert_eq!(w.len(), 1, "its PowerShell, not the MCP server: {w:?}");
+        assert_eq!((w[0].claude, w[0].root, w[0].kb >> 10, w[0].top.as_str()), (1020, 1030, 15_030, "rustc.exe"));
+        assert!(!w[0].pids.contains(&1020), "never the session itself");
+        assert_eq!(pick(&w, 1024 * 1024).map(|w| w.root), Some(1030));
+    }
+
+    /// The same npm install on Linux and macOS: `node …/cli.js` (Linux
+    /// names it `node` in /proc, macOS's ps the program's path).
+    #[test]
+    fn npm_claude_on_unix_is_a_session() {
+        let table = vec![
+            p(10, 1, 650, "node", "node /home/user/.npm-global/lib/node_modules/@anthropic-ai/claude-code/cli.js"),
+            p(11, 10, 5, "bash", SHELL),
+            p(12, 11, 9_000, "rustc", "rustc"),
+            p(20, 1, 650, "node", "/opt/homebrew/bin/node /opt/homebrew/lib/node_modules/@anthropic-ai/claude-code/cli.js -c"),
+        ];
+        assert_eq!(sessions_in(&table), (2, 1_300));
+        let w = work_of(&table);
+        assert_eq!((w.len(), w[0].claude, w[0].pids.clone()), (1, 10, vec![11, 12]));
     }
 
     #[test]

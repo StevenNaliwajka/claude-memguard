@@ -1,6 +1,6 @@
 [package]
 name = "claude-memguard"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2021"
 license = "MIT"
 description = "Keeps a PC running many Claude Code sessions from running out of memory: a watcher, plus Claude Code hooks that hold back heavy commands while memory is low."

@@ -120,7 +120,7 @@ impl Sample {
         self.free_mb.min(self.total_mb) as f64 * 100.0 / self.total_mb as f64
     }
 
-    /// "8 % free (7.4 of 92 GB)".
+    /// "8 % free (5.1 of 64 GB)".
     pub fn words(&self) -> String {
         format!("{:.0} % free ({} of {})", self.percent(), gb(self.free_mb).trim_end_matches(" GB"), gb(self.total_mb))
     }
@@ -234,7 +234,7 @@ pub fn sample() -> Option<Sample> {
     Some(Sample { total_mb: m.ullTotalPhys >> 20, free_mb: m.ullAvailPhys >> 20, stall: None, os })
 }
 
-/// "7.4 GB", "92 GB".
+/// "7.4 GB", "64 GB".
 pub fn gb(mb: u64) -> String {
     let g = mb as f64 / 1024.0;
     if g >= 10.0 {
@@ -305,8 +305,8 @@ mod tests {
     #[test]
     fn words_read_well() {
         assert_eq!(gb(7_577), "7.4 GB");
-        assert_eq!(gb(94_208), "92 GB");
-        assert_eq!(Sample { total_mb: 94_208, free_mb: 7_577, stall: None, os: None }.words(), "8 % free (7.4 of 92 GB)");
+        assert_eq!(gb(65_536), "64 GB");
+        assert_eq!(Sample { total_mb: 65_536, free_mb: 5_243, stall: None, os: None }.words(), "8 % free (5.1 of 64 GB)");
         assert_eq!(Level::Low.word(), "low");
         assert_eq!(serde_json::to_string(&Level::Ok).unwrap(), "\"ok\"");
     }
@@ -315,8 +315,8 @@ mod tests {
     fn the_system_files_read() {
         let p = "some avg10=0.00 avg60=0.11 avg300=0.25 total=10802631\nfull avg10=37.50 avg60=0.09 avg300=0.21 total=9410550\n";
         assert_eq!(parse_pressure(p), Some(37.5));
-        let mem = "MemTotal:       96495964 kB\nMemFree: 1 kB\nMemAvailable:   77310500 kB\n";
-        assert_eq!((parse_meminfo(mem, "MemTotal"), parse_meminfo(mem, "MemAvailable")), (Some(96_495_964), Some(77_310_500)));
+        let mem = "MemTotal:       65843200 kB\nMemFree: 1 kB\nMemAvailable:   52310500 kB\n";
+        assert_eq!((parse_meminfo(mem, "MemTotal"), parse_meminfo(mem, "MemAvailable")), (Some(65_843_200), Some(52_310_500)));
         assert_eq!(parse_meminfo(mem, "Mem"), None);
         let vm = "Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages free:                               10000.\nPages active:                            99999.\nPages inactive:                           6000.\nPages speculative:                         384.\n";
         assert_eq!(parse_vm_stat(vm), Some(256));

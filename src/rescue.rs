@@ -16,9 +16,8 @@ pub const SCRIPT_PATH: &str = "/usr/local/libexec/claude-memguard-rescue";
 pub const UNIT_PATH: &str = "/etc/systemd/system/claude-memguard-rescue.service";
 pub const UNIT_NAME: &str = "claude-memguard-rescue.service";
 /// How the script's last line before a restart starts (in the journal,
-/// tagged `claude-memguard`): what a look back at why the PC restarted
-/// can find.
-#[allow(dead_code)]
+/// tagged `claude-memguard`): what `status` finds of the last restart
+/// (`last_reboot`).
 pub const MARK: &str = "rebooting: memory ran out";
 
 /// The rescue itself: bash, reading only /proc, no forks while it watches
@@ -142,6 +141,40 @@ pub fn status() -> Option<bool> {
     None
 }
 
+/// The last time the rescue restarted this PC: when (Unix seconds) and
+/// what it said, from the system journal (`journalctl -u
+/// claude-memguard-rescue.service`). None if it never has, or this
+/// account can't read the system journal (on most systems the
+/// `systemd-journal`, `adm` or `wheel` group can).
+#[cfg(target_os = "linux")]
+pub fn last_reboot() -> Option<(u64, String)> {
+    let out = Command::new("journalctl")
+        .args(["--quiet", "--no-pager", "--unit", UNIT_NAME, "--grep", MARK, "--reverse", "--lines", "1", "--output", "short-unix"])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    parse_last_reboot(&String::from_utf8_lossy(&out.stdout))
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn last_reboot() -> Option<(u64, String)> {
+    None
+}
+
+/// `last_reboot` from journalctl's `short-unix` lines (`1764000000.123456
+/// host claude-memguard[42]: rebooting: memory ran out …`): the newest
+/// with `MARK` in it.
+pub fn parse_last_reboot(text: &str) -> Option<(u64, String)> {
+    text.lines()
+        .filter_map(|l| {
+            let at = l.find(MARK)?;
+            let t: f64 = l.split_whitespace().next()?.parse().ok()?;
+            Some((t as u64, l[at..].trim().to_string()))
+        })
+        .max_by_key(|(t, _)| *t)
+}
+
 /// Whether any of it is on this PC (an older copy too).
 #[cfg(target_os = "linux")]
 pub fn present() -> bool {
@@ -259,6 +292,23 @@ mod tests {
         assert!(UNIT.contains("SyslogIdentifier=claude-memguard\n"));
         assert!(UNIT.contains(SCRIPT_PATH));
         assert!(UNIT_PATH.ends_with(UNIT_NAME));
+    }
+
+    #[test]
+    fn the_last_restart_is_read_from_the_journal() {
+        let text = "1764000000.123456 pc claude-memguard[42]: rebooting: memory ran out (the whole system): MemAvailable 1.2 % for 90 s, PSI full avg60 81, some avg60 77, swap 50 % left\n";
+        assert_eq!(
+            parse_last_reboot(text),
+            Some((
+                1_764_000_000,
+                "rebooting: memory ran out (the whole system): MemAvailable 1.2 % for 90 s, PSI full avg60 81, some avg60 77, swap 50 % left".to_string()
+            ))
+        );
+        let two = format!("1700000000.5 pc claude-memguard[9]: {MARK} (older)\n{text}");
+        assert_eq!(parse_last_reboot(&two).map(|(t, _)| t), Some(1_764_000_000), "the newest");
+        assert_eq!(parse_last_reboot("1764000000.1 pc claude-memguard[42]: watching: under 3 % …\n"), None, "no restart in it");
+        assert_eq!(parse_last_reboot("-- No entries --\n"), None);
+        assert_eq!(parse_last_reboot(""), None);
     }
 
     /// The rescue's own decisions, run by bash on files of the test's (dry:

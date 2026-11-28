@@ -65,11 +65,13 @@
 //! `<local data>/claude-memguard/memguard.log` (Linux: the journal too,
 //! `journalctl --user -t claude-memguard`).
 //!
-//! A home that isn't the account's own (a test's), or
-//! `CLAUDE_MEMGUARD_FILES_ONLY=1`, gets files only: no service started, no
-//! registry, no root, no notification. `CLAUDE_MEMGUARD_NO_ROOT=1` never
-//! asks for root; `CLAUDE_MEMGUARD_GOAL_WATCH=off` turns the goal watchdog
-//! off.
+//! A home that isn't the account's own (a test's: `$HOME`, Windows'
+//! `%USERPROFILE%`), or `CLAUDE_MEMGUARD_FILES_ONLY=1`, gets files only: no
+//! service started, no registry, no root, no notification.
+//! `CLAUDE_MEMGUARD_NO_ROOT=1` never asks for root;
+//! `CLAUDE_MEMGUARD_GOAL_WATCH=off` turns the goal watchdog off;
+//! `CLAUDE_MEMGUARD_NOTIFY=off` shows no notifications (`on`: even with
+//! files only).
 
 mod heavy;
 mod hook;

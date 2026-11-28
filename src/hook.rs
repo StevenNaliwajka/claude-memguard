@@ -106,12 +106,17 @@ pub fn flag_words(level: Level, s: &Sample, st: Option<&State>) -> String {
 /// went in the last few seconds).
 fn my_turn() -> bool {
     let Some(p) = data_dir().map(|d| d.join("released")) else { return true };
-    let last = std::fs::read_to_string(&p).ok().and_then(|t| t.trim().parse::<u64>().ok()).unwrap_or(0);
-    let t = now();
+    turn_at(&p, now())
+}
+
+/// `my_turn` at `t`, the last one's time in `p`; this one's noted there.
+/// A time ahead of `t` (the clock went back) doesn't hold anything up.
+fn turn_at(p: &Path, t: u64) -> bool {
+    let last = std::fs::read_to_string(p).ok().and_then(|t| t.trim().parse::<u64>().ok()).unwrap_or(0);
     if last + RELEASE_GAP > t && last <= t {
         return false;
     }
-    let _ = write_atomic(&p, t.to_string().as_bytes());
+    let _ = write_atomic(p, t.to_string().as_bytes());
     true
 }
 
@@ -175,7 +180,9 @@ fn before_tool(cfg: &Config, input: &Input) -> Option<Value> {
             std::thread::sleep(beat);
             let Some(x) = sample() else { break };
             now_s = x;
-            if level_of(&x, cfg, Level::Low) < Level::Low && my_turn() {
+            // Read again: settings changed meanwhile apply to what's held.
+            let c = config();
+            if level_of(&x, &c, Level::Low) < Level::Low && my_turn() {
                 back = true;
                 break;
             }
@@ -195,7 +202,7 @@ fn before_tool(cfg: &Config, input: &Input) -> Option<Value> {
         }
         t.denied(now());
         tell(session, &t);
-        let lv = level_of(&now_s, cfg, Level::Low);
+        let lv = level_of(&now_s, &config(), Level::Low);
         return Some(deny(&denied_words(&flag_words(lv.max(Level::Low), &now_s, st.as_ref()), tool, Some(waited)), None));
     }
     if level >= Level::Tight {
@@ -450,6 +457,22 @@ mod tests {
         assert!(text.starts_with("memguard stopped `cargo test --workspace` (30 GB, at ") && text.contains("(3 % free)"), "{text}");
         assert_eq!(v["hookSpecificOutput"]["hookEventName"], "PostToolUse");
         assert!(v["systemMessage"].as_str().unwrap().ends_with(": out of memory"));
+    }
+
+    #[test]
+    fn held_commands_go_one_at_a_time() {
+        let dir = std::env::temp_dir().join(format!("claude-memguard-turn-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let p = dir.join("released");
+        assert!(turn_at(&p, 1000), "none went before: this one goes");
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "1000", "and says so");
+        assert!(!turn_at(&p, 1000), "another at the same second waits");
+        assert!(!turn_at(&p, 1000 + RELEASE_GAP - 1), "and until the gap's gone");
+        assert!(turn_at(&p, 1000 + RELEASE_GAP), "then it goes");
+        assert!(turn_at(&p, 10), "a time ahead (the clock went back) holds nothing up");
+        std::fs::write(&p, "not a time").unwrap();
+        assert!(turn_at(&p, 2000), "nonsense in the file holds nothing up");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

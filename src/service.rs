@@ -56,7 +56,9 @@ pub fn plist_text(exe: &Path) -> String {
     )
 }
 
-/// The Run key's line.
+/// The Run key's line. Windows opens a console window for it at sign-in
+/// (it's a console program); `run` lets go of a console that's its alone
+/// (`platform::leave_own_console`), so none stays on the desktop.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn run_line(exe: &Path) -> String {
     format!("\"{}\" run", exe.display())
@@ -218,8 +220,10 @@ mod win {
         format!(r"HKCU\{RUN_KEY}\{RUN_VALUE}")
     }
 
+    /// On a home that isn't the account's own (a test's), the registry
+    /// isn't that home's: nothing is read of it.
     pub fn installed() -> bool {
-        string(RUN_KEY, RUN_VALUE).is_some_and(|v| v.contains("\" run"))
+        crate::platform::live_here() && string(RUN_KEY, RUN_VALUE).is_some_and(|v| v.contains("\" run"))
     }
 
     pub fn install(exe: &Path, live: bool) -> Result<String, String> {

@@ -33,5 +33,4 @@ jobs:
       - name: Unit tests
         run: cargo test --locked --bins
       - name: Workflow tests (end to end)
-        if: runner.os != 'Windows'
         run: cargo test --locked --test workflow

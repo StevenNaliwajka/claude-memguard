@@ -50,9 +50,10 @@ pub fn local_data() -> Option<PathBuf> {
 }
 
 /// Whether this is the account's own home, where services may be started,
-/// root asked for and notifications shown: not a test's throwaway one.
-/// `CLAUDE_MEMGUARD_FILES_ONLY=1` says no outright (Windows has no other
-/// way to tell).
+/// root asked for, the registry written and notifications shown: not a
+/// test's throwaway one. The home (`$HOME`, Windows' `%USERPROFILE%`) is
+/// held up against the account's own (the password database's, Windows'
+/// profile folder). `CLAUDE_MEMGUARD_FILES_ONLY=1` says no outright.
 pub fn live_here() -> bool {
     if std::env::var_os("CLAUDE_MEMGUARD_FILES_ONLY").is_some_and(|x| !x.is_empty() && x != "0") {
         return false;
@@ -71,7 +72,47 @@ pub fn live_here() -> bool {
     }
     #[cfg(windows)]
     {
-        true
+        match win::profile_dir() {
+            Some(own) => home().is_some_and(|h| same_windows_path(&h.to_string_lossy(), &own)),
+            None => true,
+        }
+    }
+}
+
+/// Two Windows paths name the same folder: case, `/` or `\`, a trailing
+/// `\` and the `\\?\` prefix aside.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn same_windows_path(a: &str, b: &str) -> bool {
+    let plain = |p: &str| {
+        let p = p.replace('/', "\\");
+        let p = p.strip_prefix(r"\\?\").unwrap_or(&p);
+        p.trim_end_matches('\\').to_ascii_lowercase()
+    };
+    !a.is_empty() && plain(a) == plain(b)
+}
+
+/// Whether a console with `n` processes on it is this one's alone: Windows
+/// made it for this program (started from the Run key, Explorer, Task
+/// Scheduler), and nobody's at it. 0: no console at all; 2 or more: a
+/// shell's (cmd, PowerShell, Windows Terminal), whose window is the
+/// user's.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn console_is_its_own(n: u32) -> bool {
+    n == 1
+}
+
+/// Windows: let go of a console window Windows opened for this program
+/// alone (`console_is_its_own`), so the watcher started at sign-in doesn't
+/// leave one on the desktop; one in a shell's window stays where it is.
+/// Whether it let one go. Nothing to do elsewhere.
+pub fn leave_own_console() -> bool {
+    #[cfg(windows)]
+    {
+        win::leave_own_console()
+    }
+    #[cfg(not(windows))]
+    {
+        false
     }
 }
 
@@ -214,7 +255,7 @@ pub fn parent_of(pid: u32) -> Option<u32> {
 }
 
 #[cfg(windows)]
-pub use win::{children_of, parent_of, started_at, stop};
+pub use win::{children_of, command_line, parent_of, started_at, stop};
 
 #[cfg(windows)]
 mod win {
@@ -282,7 +323,7 @@ mod win {
     /// Process `pid`'s command line (None: it's gone, or not this user's to
     /// read), through `ProcessCommandLineInformation`: a UNICODE_STRING,
     /// its text after it.
-    fn command_line(pid: u32) -> Option<String> {
+    pub fn command_line(pid: u32) -> Option<String> {
         #[link(name = "ntdll", kind = "raw-dylib")]
         extern "system" {
             fn NtQueryInformationProcess(process: HANDLE, class: u32, info: *mut std::ffi::c_void, len: u32, returned: *mut u32) -> i32;
@@ -313,6 +354,66 @@ mod win {
             }
             Some(String::from_utf16_lossy(std::slice::from_raw_parts(s.buffer, s.length as usize / 2)))
         }
+    }
+
+    #[link(name = "kernel32", kind = "raw-dylib")]
+    extern "system" {
+        fn GetConsoleProcessList(list: *mut u32, count: u32) -> u32;
+        fn FreeConsole() -> i32;
+        fn SetStdHandle(which: u32, handle: HANDLE) -> i32;
+        fn GetCurrentProcess() -> HANDLE;
+    }
+    #[link(name = "advapi32", kind = "raw-dylib")]
+    extern "system" {
+        fn OpenProcessToken(process: HANDLE, access: u32, token: *mut HANDLE) -> i32;
+    }
+    #[link(name = "userenv", kind = "raw-dylib")]
+    extern "system" {
+        fn GetUserProfileDirectoryW(token: HANDLE, dir: *mut u16, size: *mut u32) -> i32;
+    }
+
+    /// The account's own profile folder (`C:\Users\<name>`), as Windows
+    /// keeps it: not `%USERPROFILE%`, which anyone may set.
+    pub fn profile_dir() -> Option<String> {
+        const TOKEN_QUERY: u32 = 8;
+        // SAFETY: the token is closed before returning; the buffer and its
+        // size (in characters) outlive the calls.
+        unsafe {
+            let mut token = HANDLE::default();
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+                return None;
+            }
+            let mut buf = vec![0u16; 1024];
+            let mut size = buf.len() as u32;
+            let ok = GetUserProfileDirectoryW(token, buf.as_mut_ptr(), &mut size) != 0;
+            let _ = CloseHandle(token);
+            if !ok {
+                return None;
+            }
+            let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+            Some(String::from_utf16_lossy(&buf[..len])).filter(|p| !p.is_empty())
+        }
+    }
+
+    /// `super::leave_own_console`.
+    pub fn leave_own_console() -> bool {
+        // STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE: -10, -11, -12.
+        const STD: [u32; 3] = [0xFFFF_FFF6, 0xFFFF_FFF5, 0xFFFF_FFF4];
+        let mut list = [0u32; 4];
+        // SAFETY: the list and its length; FreeConsole and SetStdHandle take
+        // no pointers. A null standard handle is what Rust writes nothing to.
+        unsafe {
+            if !super::console_is_its_own(GetConsoleProcessList(list.as_mut_ptr(), list.len() as u32)) {
+                return false;
+            }
+            if FreeConsole() == 0 {
+                return false;
+            }
+            for h in STD {
+                SetStdHandle(h, HANDLE::default());
+            }
+        }
+        true
     }
 
     /// End `pid` now.
@@ -352,31 +453,63 @@ pub fn stop_all(pids: &[u32]) -> usize {
 
 // ------------------------------------------------------------------ notifications
 
+/// Whether desktop notifications are shown: `CLAUDE_MEMGUARD_NOTIFY=off`
+/// never, `=on` even on a home that isn't the account's own (a test's,
+/// with a `notify-send` of its own), else on the account's own home only
+/// (`live_here`).
+pub fn notifications_on() -> bool {
+    match std::env::var("CLAUDE_MEMGUARD_NOTIFY").as_deref() {
+        Ok("off" | "0") => false,
+        Ok("on" | "1") => true,
+        _ => live_here(),
+    }
+}
+
 /// A desktop notification: Linux through `notify-send` (freedesktop
 /// notifications), macOS through `osascript`, Windows none (the log only).
-/// Never on a home that isn't the account's own (`live_here`).
+/// One that can't be shown (no `notify-send`) is logged once and `status`
+/// says so (`state::notified`), until one is.
 pub fn notify(title: &str, body: &str, urgent: bool) {
-    if !live_here() {
+    if !notifications_on() {
         return;
     }
     #[cfg(target_os = "linux")]
     {
-        let _ = Command::new("notify-send")
+        let out = Command::new("notify-send")
             .args(["--app-name=claude-memguard", "-u", if urgent { "critical" } else { "normal" }, title, body])
             .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
+            .output();
+        crate::state::notified(sent("notify-send", "isn't installed (it comes with libnotify)", out));
     }
     #[cfg(target_os = "macos")]
     {
         let _ = urgent;
         let script = format!("display notification {} with title {}", applescript_string(body), applescript_string(title));
-        let _ = Command::new("/usr/bin/osascript").args(["-e", &script]).stdin(std::process::Stdio::null()).output();
+        let out = Command::new("/usr/bin/osascript").args(["-e", &script]).stdin(std::process::Stdio::null()).output();
+        crate::state::notified(sent("osascript", "isn't there", out));
     }
     #[cfg(windows)]
     {
         let _ = (title, body, urgent);
+    }
+}
+
+/// Whether a notifier's run showed it; else why not, in words.
+#[cfg_attr(windows, allow(dead_code))]
+pub fn sent(program: &str, missing: &str, out: std::io::Result<std::process::Output>) -> Result<(), String> {
+    match out {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(format!("{program} {missing}")),
+        Err(e) => Err(format!("couldn't run {program}: {e}")),
+        Ok(o) if !o.status.success() => {
+            let err = String::from_utf8_lossy(&o.stderr);
+            let first = err.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or_default();
+            Err(if first.is_empty() {
+                format!("{program} ended with {}", o.status)
+            } else {
+                format!("{program} ended with {}: {}", o.status, crate::procs::short(first, 120))
+            })
+        }
+        Ok(_) => Ok(()),
     }
 }
 
@@ -471,6 +604,43 @@ mod tests {
     #[test]
     fn applescript_strings_stay_one_line() {
         assert_eq!(applescript_string("a \"b\"\\\nc"), r#""a \"b\"\\\nc""#);
+    }
+
+    #[test]
+    fn a_windows_home_is_told_from_the_accounts_own() {
+        assert!(same_windows_path(r"C:\Users\Ann", r"C:\Users\Ann"));
+        assert!(same_windows_path(r"c:\users\ann\", r"C:\Users\Ann"), "case and a trailing backslash aside");
+        assert!(same_windows_path("C:/Users/Ann", r"\\?\C:\Users\Ann"), "slashes and the long-path prefix aside");
+        assert!(!same_windows_path(r"C:\Users\Ann\AppData\Local\Temp\claude-memguard-wf-x\home", r"C:\Users\Ann"), "a test's home isn't");
+        assert!(!same_windows_path(r"C:\Users\Annie", r"C:\Users\Ann"));
+        assert!(!same_windows_path("", ""), "no home is nobody's");
+    }
+
+    /// Windows' sign-in console: let go only of one this program has alone.
+    #[test]
+    fn only_a_console_of_its_own_is_let_go() {
+        assert!(console_is_its_own(1), "the Run key's: Windows made it for this program");
+        assert!(!console_is_its_own(0), "no console at all (a service, a pipe)");
+        assert!(!console_is_its_own(2), "a shell's window: `claude-memguard run` typed in cmd or PowerShell");
+        assert!(!console_is_its_own(3));
+        #[cfg(not(windows))]
+        assert!(!leave_own_console(), "nothing to do elsewhere");
+    }
+
+    #[test]
+    fn a_notifier_that_isnt_there_or_fails_says_why() {
+        let missing = std::io::Error::from(std::io::ErrorKind::NotFound);
+        assert_eq!(sent("notify-send", "isn't installed", Err(missing)), Err("notify-send isn't installed".to_string()));
+        let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        assert!(sent("notify-send", "isn't installed", Err(denied)).unwrap_err().starts_with("couldn't run notify-send: "));
+        #[cfg(unix)]
+        {
+            let out = |args: &[&str]| Command::new("sh").arg("-c").args(args).output();
+            assert_eq!(sent("x", "", out(&["exit 0"])), Ok(()));
+            let failed = sent("notify-send", "", out(&["echo; echo '  Cannot autolaunch D-Bus  ' >&2; echo more >&2; exit 1"])).unwrap_err();
+            assert!(failed.starts_with("notify-send ended with ") && failed.ends_with(": Cannot autolaunch D-Bus"), "{failed}");
+            assert!(sent("notify-send", "", out(&["exit 3"])).unwrap_err().starts_with("notify-send ended with "));
+        }
     }
 
     #[test]

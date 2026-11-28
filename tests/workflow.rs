@@ -51,6 +51,8 @@ struct Sandbox {
     claude_dir_env: bool,
     /// CLAUDE_MEMGUARD_FILES_ONLY set (else the throwaway home alone says so).
     files_only: bool,
+    /// More for every command it runs (a PATH with fakes in front).
+    env: Vec<(&'static str, std::ffi::OsString)>,
 }
 
 impl Sandbox {
@@ -66,6 +68,7 @@ impl Sandbox {
             root,
             claude_dir_env: true,
             files_only: true,
+            env: Vec::new(),
         };
         for d in [&s.home, &s.config, &s.data, &s.claude] {
             std::fs::create_dir_all(d).unwrap();
@@ -90,7 +93,12 @@ impl Sandbox {
     }
 
     fn cmd(&self, args: &[&str]) -> Command {
-        let mut c = Command::new(BIN);
+        self.cmd_of(Path::new(BIN), args)
+    }
+
+    /// `program` (this one, or a copy of it) on the throwaway home.
+    fn cmd_of(&self, program: &Path, args: &[&str]) -> Command {
+        let mut c = Command::new(program);
         c.args(args)
             .env("HOME", &self.home)
             .env("USERPROFILE", &self.home)
@@ -103,7 +111,11 @@ impl Sandbox {
             .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent")
             .env_remove("INVOCATION_ID")
             .env_remove("XPC_SERVICE_NAME")
-            .env_remove("CLAUDE_MEMGUARD_GOAL_WATCH");
+            .env_remove("CLAUDE_MEMGUARD_GOAL_WATCH")
+            .env_remove("CLAUDE_MEMGUARD_NOTIFY");
+        for (k, v) in &self.env {
+            c.env(k, v);
+        }
         if self.claude_dir_env {
             c.env("CLAUDE_CONFIG_DIR", &self.claude);
         } else {
@@ -174,6 +186,44 @@ impl Sandbox {
 
     fn hook(&self, event: &str, tool: &str, session: &str, command: Option<&str>) -> (String, Duration) {
         self.hook_with(event, tool, session, command, None, &[])
+    }
+
+    /// A folder of fake programs of the test's, in front of PATH (`alone`:
+    /// PATH is that folder only).
+    #[cfg(target_os = "linux")]
+    fn fake_bin(&mut self, alone: bool) -> PathBuf {
+        let dir = self.root.join("bin");
+        std::fs::create_dir_all(&dir).unwrap();
+        let rest = std::env::var_os("PATH").filter(|_| !alone).map(|p| std::env::split_paths(&p).collect::<Vec<_>>()).unwrap_or_default();
+        self.env.push(("PATH", std::env::join_paths(std::iter::once(dir.clone()).chain(rest)).unwrap()));
+        dir
+    }
+
+    /// A shell script `name` in the fake folder.
+    #[cfg(target_os = "linux")]
+    fn fake(&self, name: &str, body: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        let p = self.root.join("bin").join(name);
+        std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// A notify-send that notes what it was asked to show (one line each,
+    /// its arguments split by `|`) and shows nothing; notifications on,
+    /// though the home isn't the account's own. What it noted.
+    #[cfg(target_os = "linux")]
+    fn fake_notify_send(&mut self) -> PathBuf {
+        let shown = self.root.join("shown.txt");
+        if !self.env.iter().any(|(k, _)| *k == "PATH") {
+            self.fake_bin(false);
+        }
+        self.fake("notify-send", &format!("for a in \"$@\"; do printf '%s|' \"$a\" >> '{0}'; done; echo >> '{0}'", shown.display()));
+        self.env.push(("CLAUDE_MEMGUARD_NOTIFY", "on".into()));
+        shown
+    }
+
+    fn log(&self) -> String {
+        std::fs::read_to_string(self.ours().join("memguard.log")).unwrap_or_default()
     }
 
     fn write_state(&self, json: &str) {
@@ -415,9 +465,8 @@ fn install_no_start_and_claudes_folder_in_home() {
     assert_eq!(code, 2, "an unknown flag: {out}");
 }
 
-/// Unix: a home that isn't the account's own starts nothing and asks no
-/// root, even without CLAUDE_MEMGUARD_FILES_ONLY.
-#[cfg(unix)]
+/// A home that isn't the account's own starts nothing, asks no root and
+/// (Windows) leaves the registry be, even without CLAUDE_MEMGUARD_FILES_ONLY.
 #[test]
 fn a_throwaway_home_starts_nothing_on_its_own() {
     let mut s = Sandbox::new("throwaway");
@@ -432,6 +481,10 @@ fn a_throwaway_home_starts_nothing_on_its_own() {
     } else {
         assert_eq!(code, 2, "Linux's only: {out}");
     }
+    let (out, code) = s.run(&["status"]);
+    assert_eq!(code, 1, "not watching: {out}");
+    #[cfg(windows)]
+    assert!(out.contains("  watcher          not set up"), "nothing set to start at sign-in, and the real registry isn't read: {out}");
     let (out, code) = s.run(&["uninstall"]);
     assert_eq!(code, 0, "{out}");
 }
@@ -531,4 +584,204 @@ fn help_version_and_unknown_commands() {
     assert!(out.contains("unknown command: frobnicate"));
     let (_, code) = s.run(&["rescue", "sideways"]);
     assert_eq!(code, 2);
+}
+
+/// Waits up to `secs` for `f` to say yes.
+fn wait_for(secs: u64, mut f: impl FnMut() -> bool) -> bool {
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(secs) {
+        if f() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    f()
+}
+
+/// A watcher this test started: ended when the test is (only ever that one).
+struct Watcher(std::process::Child);
+
+impl Watcher {
+    fn start(mut c: Command) -> Watcher {
+        Watcher(c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap())
+    }
+}
+
+impl Drop for Watcher {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn state_of(s: &Sandbox) -> serde_json::Value {
+    std::fs::read_to_string(s.ours().join("state.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+}
+
+#[test]
+fn a_held_command_goes_once_memory_is_back_one_at_a_time() {
+    let s = Sandbox::new("released");
+    s.conf(99.5, 99.0, 30);
+    // Memory "comes back": the settings change while the command is held.
+    let back_in = |secs: u64| {
+        let p = s.config_file();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(secs));
+            std::fs::write(&p, r#"{"tight": 2, "low": 1.5, "out": 1, "wait_secs": 30, "stop": false}"#).unwrap();
+        })
+    };
+    let t = back_in(1);
+    let (out, took) = s.hook("PreToolUse", "Bash", "r1", Some("cargo build --release"));
+    t.join().unwrap();
+    let v = json(&out);
+    assert!(v["hookSpecificOutput"].get("permissionDecision").is_none(), "not turned down: {out}");
+    let said = v["hookSpecificOutput"]["additionalContext"].as_str().unwrap();
+    assert!(said.starts_with("memguard held this Bash call ") && said.contains(" s while memory was low; it's back ("), "{said}");
+    assert!(took >= Duration::from_secs(1) && took < Duration::from_secs(10), "held until it was back, not the whole 30 s ({took:?})");
+    let released: u64 = std::fs::read_to_string(s.ours().join("released")).unwrap().trim().parse().unwrap();
+    assert!(released + 15 >= now(), "its turn noted");
+
+    // Another held one, just after a third went: it waits its turn.
+    s.conf(99.5, 99.0, 30);
+    let went = now();
+    std::fs::write(s.ours().join("released"), went.to_string()).unwrap();
+    let t = back_in(1);
+    let (out, _) = s.hook("PreToolUse", "Bash", "r2", Some("npm test"));
+    let done = now();
+    t.join().unwrap();
+    assert!(out.contains("it's back"), "{out}");
+    assert!(done >= went + 4, "not within 4 s of the one before ({went} → {done})");
+    let released: u64 = std::fs::read_to_string(s.ours().join("released")).unwrap().trim().parse().unwrap();
+    assert!(released >= went + 4, "{released}");
+    assert_eq!(s.hook("PreToolUse", "Bash", "r2", Some("npm test")).0, "", "plenty now: goes, nothing said");
+}
+
+/// The watcher reads its settings again when they change, says low and
+/// back on the desktop once each (Linux: a fake notify-send), and the
+/// goal watchdog's notification goes there too.
+#[test]
+fn the_watcher_reads_its_settings_again_and_says_low_and_back() {
+    #[allow(unused_mut)]
+    let mut s = Sandbox::new("notices");
+    #[cfg(target_os = "linux")]
+    let shown = s.fake_notify_send();
+    s.plenty();
+    let w = Watcher::start(s.cmd(&["run"]));
+    let pid = w.0.id();
+    assert!(wait_for(15, || state_of(&s)["pid"] == pid && state_of(&s)["level"] == "ok"), "watching: {}", state_of(&s));
+    s.low();
+    assert!(wait_for(15, || state_of(&s)["level"] == "low"), "low within a few looks of the change: {}", state_of(&s));
+    assert!(s.log().contains("settings read again: tight under 100 % free, low under 99 %"), "{}", s.log());
+    assert!(s.log().contains("memory low: "), "{}", s.log());
+    s.plenty();
+    assert!(wait_for(15, || state_of(&s)["level"] == "ok"), "and back: {}", state_of(&s));
+    #[cfg(target_os = "linux")]
+    {
+        let notes = || std::fs::read_to_string(&shown).unwrap_or_default();
+        assert!(wait_for(5, || notes().lines().count() == 2), "{}", notes());
+        let lines: Vec<String> = notes().lines().map(str::to_string).collect();
+        assert!(lines[0].starts_with("--app-name=claude-memguard|-u|normal|Memory is low|") && lines[0].contains("Claude sessions use"), "{lines:?}");
+        assert!(lines[1].starts_with("--app-name=claude-memguard|-u|normal|Memory is back|") && lines[1].contains("% free ("), "{lines:?}");
+        let tp = s.root.join("loop.jsonl");
+        looping_transcript(&tp);
+        let (out, _) = s.hook_with("PreToolUse", "Bash", "n1", Some("ls"), Some(&tp), &[]);
+        assert!(out.contains("deny"), "{out}");
+        assert!(
+            notes().lines().nth(2).is_some_and(|l| l.contains("|A Claude session is looping on its goal|shop (n1): its /goal re-prompted it ")),
+            "{}",
+            notes()
+        );
+        let (out, _) = s.run(&["status"]);
+        assert!(!out.contains("notifications"), "they're shown: nothing to say: {out}");
+    }
+    drop(w);
+}
+
+/// Linux: no notify-send, a notification is logged once as not shown, and
+/// `status` says so until one is.
+#[cfg(target_os = "linux")]
+#[test]
+fn notifications_without_notify_send_are_said_in_the_log_and_status() {
+    let mut s = Sandbox::new("nonotify");
+    s.plenty();
+    s.fake_bin(true);
+    s.env.push(("CLAUDE_MEMGUARD_NOTIFY", "on".into()));
+    let tp = s.root.join("loop.jsonl");
+    looping_transcript(&tp);
+    for session in ["m1", "m2"] {
+        let (out, _) = s.hook_with("PreToolUse", "Bash", session, Some("ls"), Some(&tp), &[]);
+        assert!(out.contains("deny"), "{out}");
+    }
+    assert_eq!(s.log().matches("desktop notifications can't be shown: notify-send isn't installed").count(), 1, "logged once: {}", s.log());
+    let (out, _) = s.run(&["status"]);
+    assert!(out.contains("  notifications    none shown since ") && out.contains(": notify-send isn't installed (it comes with libnotify)"), "{out}");
+    let shown = s.fake_notify_send();
+    let (out, _) = s.hook_with("PreToolUse", "Bash", "m3", Some("ls"), Some(&tp), &[]);
+    assert!(out.contains("deny"), "{out}");
+    assert!(std::fs::read_to_string(&shown).unwrap().contains("A Claude session is looping"));
+    assert!(s.log().contains("desktop notifications are shown again"), "{}", s.log());
+    let (out, _) = s.run(&["status"]);
+    assert!(!out.contains("notifications"), "shown again: {out}");
+}
+
+/// Linux: the rescue's last restart of the PC, from the journal (a fake
+/// journalctl), in `status`.
+#[cfg(target_os = "linux")]
+#[test]
+fn status_says_when_the_rescue_last_restarted_the_pc() {
+    let mut s = Sandbox::new("rescued");
+    s.plenty();
+    s.fake_bin(false);
+    let t = now() - 600;
+    s.fake(
+        "journalctl",
+        &format!(
+            "case \"$*\" in *'--unit claude-memguard-rescue.service'*'--grep rebooting: memory ran out'*) echo '{t}.250000 pc claude-memguard[77]: rebooting: memory ran out (the whole system): MemAvailable 1.2 % for 90 s, PSI full avg60 81, some avg60 77, swap 50 % left' ;; esac"
+        ),
+    );
+    s.run(&["install"]);
+    let (out, _) = s.run(&["status"]);
+    let first = out.lines().next().unwrap();
+    assert!(first.contains(" · the rescue restarted this PC at ") && first.contains("(memory ran out)"), "{out}");
+    assert!(out.contains(" restarted this PC: rebooting: memory ran out (the whole system): MemAvailable 1.2 % for 90 s"), "{out}");
+    assert!(out.lines().any(|l| l.starts_with("  last rescue      ")), "{out}");
+    s.fake("journalctl", "exit 0");
+    let (out, _) = s.run(&["status"]);
+    assert!(!out.contains("rescue restarted") && !out.contains("last rescue"), "it never has: nothing said: {out}");
+}
+
+/// The program file replaced (an update): the watcher ends, for its
+/// service manager to start the new one (it's "managed" here, so it
+/// starts nothing itself).
+#[test]
+fn the_watcher_starts_again_on_an_update() {
+    let s = Sandbox::new("update");
+    s.plenty();
+    let dir = s.root.join("prog");
+    std::fs::create_dir_all(&dir).unwrap();
+    let prog = dir.join(Path::new(BIN).file_name().unwrap());
+    std::fs::copy(BIN, &prog).unwrap();
+    let mut c = s.cmd_of(&prog, &["run"]);
+    c.env("INVOCATION_ID", "test");
+    let mut w = Watcher::start(c);
+    let pid = w.0.id();
+    assert!(wait_for(15, || state_of(&s)["pid"] == pid), "watching: {}", state_of(&s));
+    std::thread::sleep(Duration::from_secs(4));
+    assert!(w.0.try_wait().unwrap().is_none(), "nothing changed: still watching");
+    // As an installer does: the new one written beside it, then moved in.
+    let mut new = std::fs::read(BIN).unwrap();
+    new.extend_from_slice(b"\0update");
+    std::fs::write(dir.join("new"), &new).unwrap();
+    std::fs::rename(&prog, dir.join("old")).unwrap();
+    std::fs::rename(dir.join("new"), &prog).unwrap();
+    let mut ended = None;
+    assert!(
+        wait_for(20, || {
+            ended = w.0.try_wait().unwrap();
+            ended.is_some()
+        }),
+        "it ends on the update"
+    );
+    assert_eq!(ended.unwrap().code(), Some(0));
+    assert!(s.log().contains("claude-memguard was updated: the watcher starts again on the new one"), "{}", s.log());
 }

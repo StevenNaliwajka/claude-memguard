@@ -39,7 +39,13 @@ pub struct Here {
     pub rescue: Option<bool>,
     /// Memory now (when the watcher isn't running).
     pub now: Option<Sample>,
+    /// Linux: the last time the rescue restarted this PC, and what it said.
+    pub rescued: Option<(u64, String)>,
 }
+
+/// For how long the first line of `status` says the rescue restarted the
+/// PC (seconds); its own line says so for good.
+const RESCUED_NEWS: u64 = 24 * 3600;
 
 impl Here {
     pub fn set_up(&self) -> bool {
@@ -83,6 +89,9 @@ impl Here {
         } else if !self.hooks {
             bits.push("Claude's hooks are missing: claude-memguard install puts them back".into());
         }
+        if let Some((at, _)) = self.rescued.as_ref().filter(|(at, _)| at + RESCUED_NEWS >= now()) {
+            bits.push(format!("the rescue restarted this PC at {} (memory ran out)", clock(*at)));
+        }
         if self.rescue == Some(false) {
             bits.push("restart-when-stuck not set up (claude-memguard rescue install)".into());
         }
@@ -106,6 +115,7 @@ pub fn look() -> Here {
         now: if st.is_none() { sample() } else { None },
         state: st,
         rescue: rescue::status(),
+        rescued: rescue::last_reboot(),
     }
 }
 
@@ -215,6 +225,12 @@ pub fn status_lines() -> (Vec<String>, bool) {
             if r { format!("{} running", rescue::UNIT_NAME) } else { "not installed (claude-memguard rescue install)".into() }
         ));
     }
+    if let Some((at, said)) = &h.rescued {
+        out.push(format!("  last rescue      {} restarted this PC: {}", clock(*at), short(said, 160)));
+    }
+    if let Some((at, why)) = crate::state::notify_problem() {
+        out.push(format!("  notifications    none shown since {}: {why}", clock(at)));
+    }
     if let Some(d) = crate::state::data_dir() {
         out.push(format!("  log              {}", d.join("memguard.log").display()));
     }
@@ -235,9 +251,14 @@ mod tests {
         let cfg = Config::default();
         assert!(Here::default().words(&cfg).starts_with("Not set up"));
         let st = State { at: now(), level: Level::Tight, free_mb: 15_000, total_mb: 100_000, sessions: 2, sessions_mb: 900, ..Default::default() };
-        let h = Here { hooks: true, service: true, state: Some(st), rescue: Some(true), now: None, hooks_elsewhere: false };
+        let h = Here { hooks: true, service: true, state: Some(st), rescue: Some(true), now: None, hooks_elsewhere: false, rescued: None };
         assert!(h.set_up() && !h.needs_you());
         assert_eq!(h.words(&cfg), "Memory tight: 15 % free (15 of 98 GB) · 2 Claude sessions (0.9 GB)");
+        let h = Here { rescued: Some((now() - 3600, rescue::MARK.to_string())), ..h };
+        assert!(h.words(&cfg).ends_with(&format!(" · the rescue restarted this PC at {} (memory ran out)", clock(now() - 3600))), "{}", h.words(&cfg));
+        assert!(!h.needs_you(), "nothing to do about it");
+        let h = Here { rescued: Some((now() - 2 * RESCUED_NEWS, rescue::MARK.to_string())), ..h };
+        assert!(!h.words(&cfg).contains("rescue"), "two days on, only its own line says so: {}", h.words(&cfg));
         let h = Here { rescue: Some(false), ..h };
         assert!(!h.needs_you(), "the rescue is optional");
         assert!(h.words(&cfg).ends_with("restart-when-stuck not set up (claude-memguard rescue install)"));

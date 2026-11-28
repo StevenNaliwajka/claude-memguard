@@ -122,12 +122,28 @@ claude-memguard status
 
 `status` shows the level, the thresholds, where the files are, whether the
 hooks and the watcher are set up, and the last few commands memguard stopped.
-It exits with 1 when something still needs doing.
+It exits with 1 when something still needs doing. Two more lines show up
+when they have something to say:
+
+```
+  last rescue      2026-01-31 03:14:05 restarted this PC: rebooting: memory ran out (the whole system): …
+  notifications    none shown since 2026-01-31 16:40:05: notify-send isn't installed (it comes with libnotify)
+```
+
+- `last rescue` (Linux): the last time the rescue unit restarted the PC,
+  read from the system journal. For a day after, the first line says so too.
+  Reading the system journal takes membership of a group such as
+  `systemd-journal`, `adm` or `wheel` on most distributions; without it the
+  line isn't shown.
+- `notifications`: desktop notifications can't be shown, and why. The log
+  says so once; the line goes as soon as one is shown again.
 
 ## Settings
 
 The settings file is `<config dir>/claude-memguard/config.json`. The watcher
-reads it again every 30 seconds, and each hook call reads it.
+reads it again within a few seconds of a change (and every 30 seconds
+anyway), and each hook call reads it, a command held waiting for memory
+included.
 
 | Key                | Default | Meaning                                                          |
 |--------------------|---------|------------------------------------------------------------------|
@@ -154,7 +170,8 @@ JSON counts as the defaults. The PreToolUse hook's timeout in
 | Log             | `…/claude-memguard/memguard.log`, beside the state | the same                               |
 | Per-session notes | `…/claude-memguard/told/<session>.json`       | the same                                  |
 
-The log is rotated at 512 KB. On Linux the watcher's lines also go to the
+The log is rotated at 512 KB: the older half is kept as `memguard.log.old`.
+On Linux the watcher's lines also go to the
 journal: `journalctl --user -t claude-memguard`.
 
 ## Each system
@@ -162,18 +179,29 @@ journal: `journalctl --user -t claude-memguard`.
 - **Linux**: the watcher is the systemd user service `claude-memguard.service`
   (`~/.config/systemd/user/`), restarted if it ends. Memory comes from
   `/proc/meminfo` and `/proc/pressure/memory`. Notifications go through
-  `notify-send`.
+  `notify-send` (the `libnotify-bin` package on Debian and Ubuntu,
+  `libnotify` on Fedora and Arch); without it they're logged, and `status`
+  says they can't be shown.
 - **macOS**: the watcher is the LaunchAgent `io.github.claude-memguard`
   (`~/Library/LaunchAgents/io.github.claude-memguard.plist`), kept alive by
   launchd. Memory comes from `vm_stat` and `sysctl`. Notifications go through
   `osascript`.
 - **Windows**: the watcher starts from the `claude-memguard` value of the
   `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` key, and `install`
-  also starts it right away. Memory comes from `GlobalMemoryStatusEx`. There
-  are no desktop notifications; the log has everything.
+  also starts it right away. claude-memguard is a console program, so
+  Windows opens a console window for it at sign-in; the watcher lets go of
+  a console that's its alone, and the window closes at once (one in a
+  terminal you started it from stays). Memory comes from
+  `GlobalMemoryStatusEx`. There are no desktop notifications; the log has
+  everything.
 
-When the program file is replaced (an update), the watcher notices within 30
-seconds and starts again on the new one.
+Claude Code counts as a session whether it's the native `claude` program or
+an npm install (`node …/@anthropic-ai/claude-code/cli.js`, `node.exe` on
+Windows).
+
+When the program file is replaced (an update), the watcher notices within a
+few seconds, once the new file has stopped changing, and starts again on the
+new one.
 
 ## The Linux rescue unit
 
@@ -196,7 +224,8 @@ pressure of 50 or more (most tasks waiting; VMs whose vCPUs keep running keep
 asks the kernel's OOM killer to end the process with the highest
 `oom_score`, and asks again every 15 seconds. When memory has been gone for
 90 seconds, it logs `rebooting: memory ran out …` to the journal (tag
-`claude-memguard`) and restarts the PC before it freezes for good.
+`claude-memguard`) and restarts the PC before it freezes for good. `status`
+shows the last time it did (`last rescue`).
 
 `claude-memguard rescue uninstall` removes it. `status` says whether it is
 installed. Set `CLAUDE_MEMGUARD_NO_ROOT=1` to make sure claude-memguard never
@@ -222,9 +251,12 @@ delete the binary (`cargo uninstall claude-memguard`).
 | `CLAUDE_MEMGUARD_FILES_ONLY=1`    | Files only: no service started, no registry, no root, no notifications |
 | `CLAUDE_MEMGUARD_NO_ROOT=1`       | Never use sudo or pkexec                                       |
 | `CLAUDE_MEMGUARD_GOAL_WATCH=off`  | Turn the goal-loop watchdog off                                |
+| `CLAUDE_MEMGUARD_NOTIFY=off`      | No desktop notifications (`on`: show them even in files-only mode) |
 
-On Linux and macOS, a `HOME` that isn't the account's own home directory
-(a test's temporary one, for example) also means files only.
+A home that isn't the account's own (a test's temporary one, for example)
+also means files only: on Linux and macOS a `HOME` other than the account's
+home directory, on Windows a `USERPROFILE` other than the account's profile
+folder.
 
 ## Tests
 
@@ -233,26 +265,40 @@ cargo test --bins            # unit tests
 cargo test --test workflow   # workflow tests: the real binary, end to end
 ```
 
+Both run on Linux, macOS and Windows (CI runs them on all three).
+
 The **unit tests** cover the levels and their thresholds, which commands are
 heavy, the hook's JSON in and out, merging hooks into `settings.json` and
-taking them out again, reading `ps` output and cgroups, choosing what to
-stop, the goal-loop detection on synthetic transcript lines, the config
-defaults and parsing, and on Linux the rescue script's decisions, run on
-fake `/proc` files.
+taking them out again, reading `ps` output and cgroups, made-up process
+tables (the native `claude`, npm's `node …/cli.js` on Linux, macOS and
+Windows) and choosing what to stop, the watcher stopping a process (a child
+the test starts, in a made-up table where it's the only command), the
+notifications for low, out, back and a stop, held commands going one at a
+time, noticing an update, log rotation, telling a test's Windows home from
+the account's own and when to let go of a console, the rescue's last
+restart read from journal lines, the goal-loop detection on synthetic
+transcript lines, the config defaults and parsing, and on Linux the rescue
+script's decisions, run on fake `/proc` files.
 
 The **workflow tests** run the built binary the way you and Claude Code run
-it. Each test gets a temporary `HOME`, `XDG_*` folders, `APPDATA` and
-`CLAUDE_CONFIG_DIR`, and sets thresholds in its config so this PC counts as
-plenty, tight or low, whatever memory it has. They feed the hook JSON on
-stdin for each event: a heavy command held and then denied, a light command
-allowed, the fast deny after two in a row, the SessionStart note, the
-PostToolUse note for a stopped command, and the goal-loop watchdog. They also
-run install and uninstall (files only), `status`, and the watcher itself
-with `stop` off.
+it. Each test gets a temporary `HOME`, `USERPROFILE`, `XDG_*` folders,
+`APPDATA`, `LOCALAPPDATA` and `CLAUDE_CONFIG_DIR`, and sets thresholds in its
+config so this PC counts as plenty, tight or low, whatever memory it has.
+They feed the hook JSON on stdin for each event: a heavy command held and
+then denied, a held command let go once memory is back (and one held for
+its turn after another went), a light command allowed, the fast deny after
+two in a row, the SessionStart note, the PostToolUse note for a stopped
+command, and the goal-loop watchdog. They also run install and uninstall
+(files only), a temporary home that starts nothing on its own, `status`, and
+the watcher itself with `stop` off: its state, its settings read again when
+they change, and its restart when its program file is replaced. On Linux a
+fake `notify-send` on `PATH` records the low, back and goal-watchdog
+notifications, a `PATH` without one shows the log line and `status` line,
+and a fake `journalctl` shows the rescue's last restart in `status`.
 
 The tests never touch your real `~/.claude/settings.json`, systemd, launchd
-or the registry. The only process they end is a watcher they started
-themselves.
+or the registry, and show nothing on your desktop. The only processes they
+end are ones they started themselves.
 
 ## License
 
