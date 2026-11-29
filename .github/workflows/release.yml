@@ -18,7 +18,7 @@ env:
 
 jobs:
   version:
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux]
     outputs:
       tag: ${{ steps.v.outputs.tag }}
       new: ${{ steps.v.outputs.new }}
@@ -45,19 +45,19 @@ jobs:
       fail-fast: true
       matrix:
         include:
-          - os: ubuntu-latest
+          - os: linux
             target: x86_64-unknown-linux-gnu
             asset: claude-memguard-linux-x86_64
-          - os: macos-latest
+          - os: macos
             target: aarch64-apple-darwin
             asset: claude-memguard-macos-arm64
-          - os: macos-latest
+          - os: macos
             target: x86_64-apple-darwin
             asset: claude-memguard-macos-x86_64
-          - os: windows-latest
+          - os: windows
             target: x86_64-pc-windows-msvc
             asset: claude-memguard-windows-x86_64.exe
-    runs-on: ${{ matrix.os }}
+    runs-on: [self-hosted, "${{ matrix.os }}"]
     steps:
       - uses: actions/checkout@v4
       - name: Rust
@@ -83,7 +83,7 @@ jobs:
   release:
     needs: [version, build]
     if: needs.version.outputs.new == 'true'
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
